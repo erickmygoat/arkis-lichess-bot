@@ -28,13 +28,13 @@ Make a new Lichess account for the bot. Sign in with it in your browser. Then op
 
 **Making an account a bot cannot be undone.** The account can then only play as a bot. Lichess only allows this for an account that has never played.
 
-From then on, opening the window puts the bot online, and closing it takes the bot offline again. The window shows the running game and has two switches: one for challenging other bots, one for rated games.
+From then on, opening the window puts the bot online, and closing it takes the bot offline again. The window shows the running games: one on the big board, all of them on small ones; click a small board to see it large. It has switches for challenging other bots and for rated games, and buttons for the clock and for how many games it plays at once.
 
 ## Running without the window
 
     python bot.py
 
-This uses the key that the window has saved. Type `offline` and press Enter to stop after the running game. Type `resign` to give up the game and stop.
+This uses the key that the window has saved. Type `offline` and press Enter to stop after the running games. Type `resign` to give them up and stop.
 
 Change a setting with `--set NAME=VALUE`. You can use it more than once. The program keeps the change.
 
@@ -44,14 +44,16 @@ Change a setting with `--set NAME=VALUE`. You can use it more than once. The pro
 | `rated`   | off     | Also play games that count for the rating. `rated=1` turns it on. |
 | `seek`    | on      | Challenge other bots when nobody challenges it. `seek=0` turns it off. |
 | `clock`   | `3+2`   | Time control of its own challenges: whole minutes + seconds per move. |
-| `threads` | `0`     | Processor threads. `0` lets the program decide from what the PC can spare. |
+| `games`   | `4`     | How many games at once. Each has its own engine; they share the PC evenly. |
+| `threads` | `0`     | Processor threads for all games together. `0` lets the program decide from what the PC can spare. |
 | `level`   | `2500`  | Its guess of its own strength among bots. Used to pick opponents. It is corrected after each game against a bot. |
 
 ## What it does
 
 - Accepts standard chess from 1+0 up to one hour, with at most 60 seconds increment.
 - Declines other challenges and gives Lichess the matching reason: another variant, no clock, too fast, too slow, rated (unless switched on), or busy.
-- Challenges other bots if `seek` is on, at most once a minute. It waits longer the more it has challenged that day, and stops when Lichess's daily limit is reached.
+- Plays several games at once. A game that runs alone gets all the threads; when others begin, they share.
+- Challenges other bots if `seek` is on, normally one every half minute. It waits longer the more it has challenged that day, asks nobody twice within two hours, and stops when Lichess's daily limit is reached.
 - Thinks on the opponent's time.
 - Carries on after a lost connection.
 - Starts the engine again if it crashes.

@@ -72,13 +72,14 @@ class Engine:
         except (OSError, ValueError):
             pass                                    # it has stopped: _listen reports that
 
-    def set(self, options: dict):
+    def set(self, options: dict, wait: bool = True):
         for name, value in options.items():
             if name in self.has and self.options.get(name) != value:
                 self.options[name] = value
                 self.send(f"setoption name {name} value {str(value).lower() if isinstance(value, bool) else value}")
-        self.send("isready")
-        self._wait(60)
+        if wait:
+            self.send("isready")
+            self._wait(60)
 
     def new_game(self):
         self.send("ucinewgame")
@@ -106,10 +107,11 @@ class Search:
 
 
 class Game(threading.Thread):
-    def __init__(self, api: Lichess, start: dict, me: str, engine, folder: Path, tell, log):
-        """start: the "game" of Lichess's gameStart; engine(): gives an engine, engine(broken) a new one instead."""
+    def __init__(self, api: Lichess, start: dict, me: str, engine, folder: Path, tell, log, share=lambda: None):
+        """start: the "game" of Lichess's gameStart; engine(): gives an engine, engine(broken) a new one instead;
+        share(): how many threads this game may use now, while others may be running."""
         super().__init__(daemon=True, name="game " + (start.get("gameId") or start["id"]))
-        self.api, self.me, self.get_engine, self.folder, self.tell, self.log = api, me.lower(), engine, folder, tell, log
+        self.api, self.me, self.get_engine, self.folder, self.tell, self.log, self.share = api, me.lower(), engine, folder, tell, log, share
         self.id = start.get("gameId") or start["id"]
         self.seconds_left = start.get("secondsLeft")
         self.box: queue.Queue = queue.Queue()
@@ -118,6 +120,7 @@ class Game(threading.Thread):
         self.sign = time.monotonic()                # the stream's last sign of life
         self.full: dict | None = None
         self.board = chess.Board()
+        self.moves: list[str] = []                  # as Lichess writes them (castling in a game from a position: king takes rook)
         self.side = chess.WHITE
         self.clock = {chess.WHITE: 0, chess.BLACK: 0}
         self.turn_began = time.monotonic()
@@ -135,6 +138,7 @@ class Game(threading.Thread):
         self.comments: dict[int, list[str]] = {}
         self.answered_draw = self.answered_takeback = -1
         self.claim_at: float | None = None
+        self.end_at: float | None = None            # when it takes the result from the other stream, if its own stays silent
         self.result = "*"
         self.reason = "unterminated"
         self.finish: dict = {}
@@ -171,6 +175,8 @@ class Game(threading.Thread):
                 wait = max(wait, self.api.quiet_for + 0.5)
             except Unreachable as e:
                 self.log(f"{self.id}: {e}, trying again")
+            except Exception as e:                  # never deaf in the middle of a game
+                self.log(f"{self.id}: error: {type(e).__name__}: {e}, trying again")
             if self.over.wait(wait):
                 return
             wait = min(wait * 2, 10)
@@ -244,14 +250,14 @@ class Game(threading.Thread):
 
     def _state(self, state: dict, known_since: float | None, begins: bool):
         """known_since: after a gap in the stream, the moment up to which nothing had happened."""
-        moves, now = state.get("moves", "").split(), time.monotonic()
-        old = [m.uci() for m in self.board.move_stack]
+        moves, now, old = state.get("moves", "").split(), time.monotonic(), self.moves
         if begins or moves[:len(old)] != old:       # the beginning, or a move was taken back
             first = self.full.get("initialFen", "startpos")
             self.board = chess.Board() if first == "startpos" else chess.Board(first)
             old = []
         for uci in moves[len(old):]:
             self.board.push(self.board.parse_uci(uci))
+        self.moves = moves
         fresh = begins or len(moves) != len(old) or not old
         self.clock = {chess.WHITE: state.get("wtime") or 0, chess.BLACK: state.get("btime") or 0}
         if begins and self.seconds_left is not None and self.board.turn == self.side:
@@ -288,8 +294,7 @@ class Game(threading.Thread):
         self.over.set()
 
     def _finish_from_events(self, game: dict):
-        if not self.over.is_set():                  # its own stream usually says it first
-            self._ended((game.get("status") or {}).get("name", "unknownFinish"), game.get("winner"))
+        self.end_at = time.monotonic() + 2          # its own stream says it too, and brings the last move
 
     # ---- thinking ----------------------------------------------------------------------------------------------------------
     def _engine(self) -> Engine:
@@ -327,6 +332,8 @@ class Game(threading.Thread):
 
     def _go(self, ponder: str | None):
         ply = len(self.board.move_stack)
+        if not self.asked and (threads := self.share()):    # the engine rests: the moment to take more or less of the PC
+            self.engine.set({"Threads": threads}, wait=False)
         moves = [m.uci() for m in self.board.move_stack] + ([ponder] if ponder else [])
         first = self.full.get("initialFen", "startpos")
         self.engine.send("position " + ("startpos" if first == "startpos" else "fen " + first) + (" moves " + " ".join(moves) if moves else ""))
@@ -430,6 +437,8 @@ class Game(threading.Thread):
     # ---- time passes ---------------------------------------------------------------------------------------------------------
     def _time_passes(self):
         now, ply = time.monotonic(), len(self.board.move_stack)
+        if self.end_at and now > self.end_at and not self.over.is_set():
+            return self._ended((self.finish.get("status") or {}).get("name", "unknownFinish"), self.finish.get("winner"))
         if self.over.is_set() or not self.full:
             return
         s = self.search
@@ -474,11 +483,12 @@ class Game(threading.Thread):
                     break
                 line.append(board.san(move))
                 board.push(move)
-        score = self.score.pov(self.side) if self.score else None
+        score = self.score.white() if self.score else None              # as on Lichess: + White is better, - Black is
+        mine = self.score.pov(self.side).score(mate_score=10000) / 50 if self.score else 0      # x 2: Stockfish's scale
         return {"id": self.id, "fen": self.board.fen(), "last": self.board.peek().uci() if self.board.move_stack else None, "white_below": self.side,
                 "names": {c: self.name(c) for c in (True, False)}, "clock": dict(self.clock), "at": self.turn_began, "over": self.over.is_set(),
                 "runs": self.board.turn if ply > 1 and not self.over.is_set() else None, "clock_name": self.clock_name(), "rated": bool((self.full or {}).get("rated")),
-                "score": None if not score else f"mate in {abs(score.mate())}" if score.is_mate() else f"{score.score() / 50:+.1f}",     # x 2: Stockfish's scale
+                "score": None if not score else f"mate in {abs(score.mate())}" if score.is_mate() else f"{score.score() / 50:+.1f}", "mine": mine,
                 "depth": self.depth, "speed": self.speed, "line": " ".join(line), "result": self.result, "reason": self.reason}
 
     def _show(self, now: bool = False):

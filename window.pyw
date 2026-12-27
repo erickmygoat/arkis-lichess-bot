@@ -2,8 +2,9 @@
 ARKIS on Lichess: the window. Open it with a double click ("ARKIS on Lichess" in the project folder).
 
 First it leads through the account: get the key, paste it, make the account a bot. From then on, opening the window puts
-ARKIS online and closing it takes ARKIS offline again; it shows the running game and has the switches for challenging
-other bots and for rated games. Everything that needs the internet runs beside it, so the window never hangs.
+ARKIS online and closing it takes ARKIS offline again; it shows the running games and has the switches for challenging
+other bots, for how many games at once and for rated games. Everything that needs the internet runs beside it, so the
+window never hangs.
 """
 from __future__ import annotations
 
@@ -30,7 +31,34 @@ import lichess                                                                  
 BACK, CARD, LINE, TEXT, DIM, ACCENT, GOOD, BAD = "#14181D", "#1C2229", "#28303A", "#E8ECEF", "#9AA7B2", "#2FB99A", "#3FCBAB", "#E8736D"
 FONT = "Segoe UI"
 WIDE = 470
-CLOCKS = ("1+1", "3+2", "5+3", "10+5")
+CLOCKS, AT_ONCE = ("1+1", "3+2", "5+3", "10+5"), (1, 2, 4, 8)
+EMPTY = "8/8/8/8/8/8/8/8 w - - 0 1"
+
+
+def verdict(g: dict) -> tuple[str, str]:
+    """How a game (player.Game.view) stands for ARKIS: words and their colour. The number is Lichess's: + White is better, - Black is."""
+    if g["over"]:
+        mine = {"1-0": 1, "0-1": -1, "1/2-1/2": 0}.get(g["result"])
+        mine = mine if mine is None or g["white_below"] else -mine
+        return {None: ("Not played", DIM), 1: ("ARKIS won", GOOD), 0: ("A draw", TEXT), -1: ("ARKIS lost", BAD)}[mine]
+    if not g["score"]:
+        return "Thinking...", DIM
+    m = g["mine"]
+    how = "About equal" if abs(m) < 0.4 else "ARKIS is " + (("a bit better" if m < 1 else "better" if m < 3 else "winning") if m > 0 else
+                                                            ("a bit worse" if m > -1 else "worse" if m > -3 else "losing"))
+    return f"{how}   {g['score']}", TEXT if abs(m) < 1 else GOOD if m > 0 else BAD
+
+
+def time_left(g: dict, white: bool) -> str:
+    if g["clock_name"] == "no clock":
+        return ""
+    left = max(0.0, g["clock"][white] / 1000 - (time.monotonic() - g["at"] if g["runs"] is white else 0))
+    return f"{int(left // 60)}:{int(left % 60):02}" + (f".{int(left * 10 % 10)}" if left < 20 else "")
+
+
+def put(label: tk.Label, words: str, color: str):
+    if (label["text"], str(label["fg"])) != (words, color):
+        label.config(text=words, fg=color)
 
 
 class Button(tk.Label):
@@ -112,6 +140,42 @@ class Board(tk.Canvas):
                 self.create_text(*middle, text=shape, font=font, fill="#FBFBF8" if piece.color else "#22282E")
 
 
+class Small(tk.Frame):
+    """One of several games: the other side above, ARKIS below and how it stands. A click shows it on the big board."""
+    def __init__(self, parent, field, row, choose):
+        super().__init__(parent, bg=BACK, padx=5, pady=2, highlightthickness=2, highlightbackground=BACK)
+        self.name, self.other_clock = self.line(8 * field, row)
+        self.board = Board(self, field)
+        self.board.pack()
+        self.words, self.own_clock = self.line(8 * field, row)
+        for part in (self, self.board, self.name, self.other_clock, self.words, self.own_clock):
+            part.bind("<Button-1>", lambda e: choose())
+
+    def line(self, width, height):
+        row = tk.Frame(self, bg=BACK, width=width, height=height)
+        row.pack()
+        row.pack_propagate(False)
+        clock, words = tk.Label(row, bg=BACK, fg=TEXT, font=("Consolas", 10, "bold")), tk.Label(row, bg=BACK, fg=TEXT, font=(FONT, 9), anchor="w")
+        clock.pack(side="right")
+        words.pack(side="left")
+        return words, clock
+
+    def show(self, g, chosen):
+        self.config(highlightbackground=ACCENT if chosen else BACK, cursor="hand2" if g else "arrow")
+        if not g:
+            self.board.show(EMPTY)
+            put(self.name, "free", DIM)
+            return
+        self.board.show(g["fen"], g["last"], g["white_below"])
+        put(self.name, g["names"][not g["white_below"]].removeprefix("BOT "), TEXT)
+        words, color = verdict(g)
+        put(self.words, words.removeprefix("ARKIS is ").removeprefix("ARKIS "), color)
+
+    def tick(self, g):
+        for label, white in ((self.other_clock, not g["white_below"]), (self.own_clock, g["white_below"])):
+            put(label, time_left(g, white), ACCENT if g["runs"] is white else TEXT)
+
+
 class Window:
     def __init__(self, root: tk.Tk, site: str = lichess.SITE, folder: Path | None = None):
         self.root, self.site = root, site
@@ -119,7 +183,10 @@ class Window:
         self.settings = bot.Settings.load(self.data / "settings.json")
         self.zoom = root.winfo_fpixels("1i") / 96       # Windows's scaling of the screen
         self.bot: bot.Bot | None = None
-        self.game: dict | None = None                   # player.Game.view() of the game it shows
+        self.game: dict | None = None                   # player.Game.view() of the game on the big board
+        self.places: list[dict | None] = []             # the games on the small boards
+        self.small: list[Small] = []
+        self.ended: dict[str, float] = {}               # when a game was over
         self.playing = self.closing = False             # playing: the page with the board is up
         self.todo: queue.Queue = queue.Queue()          # what the threads beside the window want done in it
         self.api: lichess.Lichess | None = None
@@ -276,7 +343,7 @@ class Window:
     # ---- ARKIS online --------------------------------------------------------------------------------------------------
     def play(self):
         self.clear()
-        self.playing, self.game, self.news = True, None, deque(maxlen=40)
+        self.playing, self.game, self.news = True, None, deque(maxlen=20)
         box = tk.Frame(self.page, bg=BACK, padx=24, pady=20)
         box.pack(fill="both", expand=True)
         left, right = tk.Frame(box, bg=BACK), tk.Frame(box, bg=BACK)
@@ -290,18 +357,25 @@ class Window:
         self.switch.pack(anchor="w")
         card = tk.Frame(left, bg=CARD, padx=14, pady=8)
         card.pack(fill="x", pady=(14, 0))
-        self.option(card, "Challenge other bots", "When nobody plays it, ARKIS asks another bot for a game.", "seek")
-        row = tk.Frame(card, bg=CARD)
-        row.pack(fill="x", pady=(0, 8))
-        self.clock_buttons = {}
-        for clock in CLOCKS:
-            self.clock_buttons[clock] = b = Button(row, clock, lambda c=clock: self.change("clock", c), main=clock == self.settings.clock, small=True)
-            b.pack(side="left", padx=(0, 6))
-        self.option(card, "Rated games", "They count for its rating. Leave this off for the first games.", "rated")
+        self.buttons = {}
+
+        def choice(name, values):
+            row = tk.Frame(card, bg=CARD)
+            row.pack(fill="x", pady=(0, 8))
+            for value in values:
+                self.buttons[name, value] = b = Button(row, str(value), lambda v=value: self.change(name, v), main=value == getattr(self.settings, name), small=True)
+                b.pack(side="left", padx=(0, 6))
+        self.option(card, "Challenge other bots", "ARKIS asks other bots for games, with this clock.", "seek")
+        choice("clock", CLOCKS)
+        self.option(card, "Rated games", "They count for its rating.", "rated")
+        self.text(card, "Games at once", 10, bold=True, pady=(6, 0))
+        self.text(card, "They share the PC: fewer games, stronger moves.", 9, DIM, pady=(0, 6))
+        choice("games", AT_ONCE)
         news = tk.Frame(left, bg=BACK, width=self.px(320), height=self.px(172))
         news.pack(fill="both", expand=True, pady=(12, 8))
         news.pack_propagate(False)
         self.news_label = self.text(news, "", 9, DIM, wrap=316, side="bottom")
+        self.news_label.config(anchor="sw")             # the newest lines stay in view
         row = tk.Frame(left, bg=BACK)
         row.pack(fill="x", side="bottom")
         for words, press in (("Its page", lambda: webbrowser.open(f"{self.site}/@/{self.me['username']}")), ("Its games", self.open_games), ("Forget the key", self.forget)):
@@ -317,7 +391,8 @@ class Window:
             if above:
                 self.board = Board(right, self.px(47))
                 self.board.pack()
-        self.thoughts = self.text(right, "", 10, DIM, wrap=370, pady=(8, 8))
+        self.verdict = self.text(right, "", 11, bold=True, wrap=370, pady=(8, 0))         # the number as on Lichess: + White, - Black
+        self.thoughts = self.text(right, "", 10, DIM, wrap=370, pady=(0, 8))
         row = tk.Frame(right, bg=BACK)
         row.pack(fill="x")
         self.watch = Button(row, "Watch on Lichess", lambda: webbrowser.open(f"{self.site}/{self.game['id']}"), small=True)
@@ -326,7 +401,29 @@ class Window:
         self.quit.pack(side="left")
         self.watch.set(False)
         self.quit.set(False)
+        self.side, self.places = tk.Frame(box, bg=BACK), []
+        self.arrange()
+        self.show_record()
         self.go_online()
+
+    def arrange(self):
+        """The small boards: a place for every game at once. One game needs none."""
+        n = max(self.settings.games, sum(bool(g) and not g["over"] for g in self.places))
+        while len(self.places) > n:                     # free places go first, then games that are over
+            self.places.pop(next(i for goes in (lambda g: not g, lambda g: g["over"]) for i, g in reversed(list(enumerate(self.places))) if goes(g)))
+        self.places += [None] * (n - len(self.places))
+        for child in self.side.winfo_children():
+            child.destroy()
+        self.side.pack_forget()
+        self.small = []
+        if n > 1:
+            columns, field = (1, 30) if n == 2 else (2, 26) if n <= 4 else (3, 19) if n <= 9 else (5, 16)
+            for i, g in enumerate(self.places):
+                small = Small(self.side, self.px(field), self.px(20), lambda i=i: self.places[i] and self.show_game(self.places[i]))
+                small.grid(row=i // columns, column=i % columns)
+                small.show(g, bool(g and self.game and g["id"] == self.game["id"]))
+                self.small.append(small)
+            self.side.pack(side="left", fill="y", padx=(20, 0))
 
     def option(self, parent, title, words, name):
         row = tk.Frame(parent, bg=CARD)
@@ -340,9 +437,11 @@ class Window:
     def change(self, name, value):
         setattr(self.settings, name, value)
         self.settings.save(self.data / "settings.json")
-        for clock, button in self.clock_buttons.items():
-            button.set(main=clock == self.settings.clock)
-        if self.bot:
+        for (kind, choice), button in self.buttons.items():
+            button.set(main=choice == getattr(self.settings, kind))
+        if name == "games":
+            self.arrange()
+        elif self.bot and name in ("clock", "rated"):
             self.bot.shy.clear()                        # who said no to the old kind of game may like the new one
 
     def go_online(self):
@@ -357,9 +456,13 @@ class Window:
         self.switch.press = self.go_offline
         self.switch.set(True, "Go offline", main=False)
 
+    @property
+    def running(self) -> int:
+        return sum(bool(g) and not g["over"] for g in self.places)
+
     def go_offline(self):
         self.bot.go_offline()
-        self.switch.set(False, "Goes offline after this game" if self.game and not self.game["over"] else "Going offline...")
+        self.switch.set(False, f"Goes offline after {'this game' if self.running == 1 else 'these games'}" if self.running else "Going offline...")
 
     def choose_engine(self):
         file = filedialog.askopenfilename(parent=self.root, title="Choose a chess engine (UCI)", filetypes=[("Programs", "*.exe"), ("All files", "*.*")])
@@ -368,8 +471,9 @@ class Window:
             self.go_online()
 
     def give_up(self):
-        if messagebox.askyesno("ARKIS on Lichess", "Give up the running game? ARKIS loses it.", parent=self.root):
-            self.bot.give_up()
+        game = self.game
+        if messagebox.askyesno("ARKIS on Lichess", f"Give up the game {game['names'][True]} - {game['names'][False]}? ARKIS loses it.", parent=self.root) and self.bot:
+            self.bot.give_up(game["id"])
 
     def open_games(self):
         self.games.mkdir(parents=True, exist_ok=True)
@@ -384,13 +488,14 @@ class Window:
 
     def close(self):
         if self.bot and not self.closing:
-            running = self.game and not self.game["over"]
-            answer = running and messagebox.askyesnocancel("ARKIS on Lichess", "A game is running.\n\nYes: ARKIS plays it to the end, then the window closes.\nNo: ARKIS gives it up, and the window closes now.", parent=self.root)
+            n = self.running
+            say, it = ("A game is", "it") if n == 1 else (f"{n} games are", "them")
+            answer = n > 0 and messagebox.askyesnocancel("ARKIS on Lichess", f"{say} running.\n\nYes: ARKIS plays {it} to the end, then the window closes.\nNo: ARKIS gives {it} up, and the window closes now.", parent=self.root)
             if answer is None:
                 return
             self.closing = True
-            self.bot.go_offline(at_once=bool(running) and not answer)
-            self.switch.set(False, "Closes after this game" if answer else "Closing...")
+            self.bot.go_offline(at_once=n > 0 and not answer)
+            self.switch.set(False, f"Closes after {'this game' if n == 1 else 'these games'}" if answer else "Closing...")
             if not answer:
                 self.root.after(12000, self.root.destroy)       # even if Lichess doesn't answer
         else:
@@ -403,14 +508,11 @@ class Window:
         elif kind == "log":
             self.news.append(f"{time.strftime('%H:%M')}  {what}")
             self.news_label.config(text="\n".join(self.news))
-        elif kind == "game" and (not self.game or self.game["over"] or self.game["id"] == what["id"]):
-            self.show_game(what)
-        elif kind == "over" and self.game and self.game["id"] == what.id:
-            self.show_game(what.view())
+        elif kind in ("game", "over"):
+            self.seen(what if kind == "game" else what.view())
         elif kind == "me":
             self.me = what
-            b = self.bot
-            self.record.config(text=f"Since it went online: {b.won} won, {b.drawn} drawn, {b.lost} lost" if b else "")
+            self.show_record()
         elif kind == "offline":
             self.bot = None
             if self.closing:
@@ -422,43 +524,77 @@ class Window:
         elif kind == "refused":
             self.status.config(text="Lichess doesn't take the key any more. Press \"Forget the key\" and get a new one.", fg=BAD)
 
+    def show_record(self):
+        kinds = {k: p for k in ("bullet", "blitz", "rapid", "classical") if (p := (self.me.get("perfs") or {}).get(k)) and p.get("games")}
+        words = ["Rating: " + ", ".join(f"{k} {p['rating']}{'?' if p.get('prov') else ''}" for k, p in kinds.items())] if kinds else []
+        if self.bot and (b := self.bot).won + b.drawn + b.lost:
+            words.append(f"Since it went online: {b.won} won, {b.drawn} drawn, {b.lost} lost")
+        self.record.config(text="\n".join(words))
+
+    def seen(self, g):
+        """News of a game: it keeps its place, a new one takes a free place or that of the game that ended first."""
+        find = lambda: next((i for i, x in enumerate(self.places) if x and x["id"] == g["id"]), None)
+        place, new = find(), False
+        if place is None:
+            if g["over"]:
+                return                                  # late news of a game whose place is taken
+            new, now = True, time.monotonic()
+            free = [i for i, x in enumerate(self.places) if not x] or sorted((i for i, x in enumerate(self.places) if x["over"]), key=lambda i: self.ended.get(self.places[i]["id"], now))
+            if free:
+                place = free[0]
+            else:                                       # more games than wanted: they were running already
+                self.places.append(g)
+                self.arrange()
+                place = find()
+        self.places[place] = g
+        if g["over"]:
+            self.ended.setdefault(g["id"], time.monotonic())
+        big = self.game
+        if not big or big["id"] == g["id"] or big["over"] and (new or time.monotonic() > self.ended.get(big["id"], 0) + 6):
+            self.show_game(g)
+        if self.small:
+            self.small[place].show(g, g["id"] == self.game["id"])
+
     def show_game(self, g):
+        if self.small and (not self.game or self.game["id"] != g["id"]):
+            for small, x in zip(self.small, self.places):
+                small.config(highlightbackground=ACCENT if x and x["id"] == g["id"] else BACK)
         self.game = g
         self.board.show(g["fen"], g["last"], g["white_below"])
         for above in (True, False):
             self.names[above].config(text=g["names"][g["white_below"] != above])
-        if g["over"]:
-            mine = {"1-0": 1, "0-1": -1, "1/2-1/2": 0}.get(g["result"])
-            mine = mine if mine is None or g["white_below"] else -mine
-            words, color = {None: ("Not played", DIM), 1: ("ARKIS won", GOOD), 0: ("A draw", TEXT), -1: ("ARKIS lost", BAD)}[mine]
-            self.thoughts.config(text=f"{words} ({g['reason']})", fg=color)
-        else:
-            self.thoughts.config(text=f"{g['score']}   depth {g['depth']}   {g['line']}" if g["score"] else "Thinking...", fg=DIM)
+        words, color = verdict(g)
+        put(self.verdict, f"{words} ({g['reason']})" if g["over"] else words, color)
+        put(self.thoughts, f"depth {g['depth']}   {g['line']}" if g["score"] and not g["over"] else "", DIM)
         self.watch.set(True)
         self.quit.set(not g["over"])
 
     def clocks(self):
-        g = self.game
-        for above in (True, False):
-            words, color = "", None if not g else g["white_below"] != above
-            if g and g["clock_name"] != "no clock":
-                left = max(0.0, g["clock"][color] / 1000 - (time.monotonic() - g["at"] if g["runs"] is color else 0))
-                words = f"{int(left // 60)}:{int(left % 60):02}" + (f".{int(left * 10 % 10)}" if left < 20 else "")
-            if self.times[above]["text"] != words:
-                self.times[above].config(text=words, fg=ACCENT if g and g["runs"] is color else TEXT)
+        if g := self.game:
+            for above in (True, False):
+                white = g["white_below"] != above
+                put(self.times[above], time_left(g, white), ACCENT if g["runs"] is white else TEXT)
+        for small, g in zip(self.small, self.places):
+            if g:
+                small.tick(g)
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--site", default=lichess.SITE, help="another address, for tests")
     ap.add_argument("--folder", type=Path, help="games, settings and log go here instead, for tests")
+    ap.add_argument("--place", help="where on the screen it opens, such as +100+50, for tests")
     a = ap.parse_args()
     ctypes.windll.shcore.SetProcessDpiAwareness(1)
-    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ARKIS.Lichess")
+    if Path(sys.executable).stem.lower().startswith("python"):          # not one of many Python windows in the taskbar
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ARKIS.Lichess")
+    os.environ.pop("PYTHONHOME", None)                                  # the launcher needs it for itself, not for what we start
     root = tk.Tk()
     icon = HERE.parent / "chess_engine" / "app" / "arkis.ico"
     if icon.exists():
         root.iconbitmap(default=str(icon))
+    if a.place:
+        root.geometry(a.place)
     Window(root, a.site, a.folder)
     root.mainloop()
 

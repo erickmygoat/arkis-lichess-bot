@@ -4,6 +4,7 @@ rules (https://lichess.org/api) and writes down every one the bot breaks.
 
     python lichess_bot/test_bot.py              all of them side by side, a bit more than a minute
     python lichess_bot/test_bot.py drops seek   only these
+    python lichess_bot/test_bot.py -j 3         three at a time, when the PC has something else to do
 
 The engine is ARKIS, or the UCI engine whose path stands in the environment variable CHESS_ENGINE.
 """
@@ -25,6 +26,7 @@ import chess.engine
 import chess.pgn
 
 import bot
+import player
 
 HERE = Path(__file__).resolve().parent
 ENGINE = Path(os.environ.get("CHESS_ENGINE", bot.ENGINE))
@@ -35,8 +37,8 @@ QUIET = subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS
 
 class Table:
     """A game on the stand-in. The opponent is ARKIS at a low depth, or `moves`; it resigns, leaves or offers a draw when told."""
-    def __init__(self, site, name, bot_is, initial=60, increment=0, fen=None, played=(), rated=False, resign=None, leave=None, draw=None, cut=0, delay=0.03, title=None):
-        self.site, self.name, self.bot, self.fen, self.rated = site, name, bot_is, fen, rated
+    def __init__(self, site, name, bot_is, initial=60, increment=0, fen=None, played=(), rated=False, resign=None, leave=None, draw=None, cut=0, delay=0.03, title=None, who="Human"):
+        self.site, self.name, self.bot, self.fen, self.rated, self.who = site, name, bot_is, fen, rated, who
         self.resign, self.leave, self.draw, self.cut, self.delay, self.title = resign, leave, draw, cut, delay, title
         self.initial, self.increment = initial * 1000, increment * 1000
         self.board = chess.Board(fen) if fen else chess.Board()
@@ -65,14 +67,14 @@ class Table:
         return s
 
     def full(self):
-        me, other = {"id": ME, "name": "ARKIS_test", "title": "BOT", "rating": 1500, "provisional": True}, {"id": "human", "name": "Human", "title": self.title, "rating": 1601}
+        me, other = {"id": ME, "name": "ARKIS_test", "title": "BOT", "rating": 1500, "provisional": True}, {"id": self.who.lower(), "name": self.who, "title": self.title, "rating": 1601}
         return {"type": "gameFull", "id": self.name, "variant": {"key": "fromPosition" if self.fen else "standard"}, "speed": "bullet", "perf": {"name": "Bullet"}, "rated": self.rated,
                 "createdAt": int(time.time() * 1000), "white": me if self.bot else other, "black": other if self.bot else me, "initialFen": self.fen or "startpos",
                 "clock": {"initial": self.initial, "increment": self.increment}, "state": self.state()}
 
     def start(self):
         return {"type": "gameStart", "game": {"gameId": self.name, "fullId": self.name + "abcd", "id": self.name, "fen": self.board.fen(), "color": "white" if self.bot else "black",
-                                              "isMyTurn": self.board.turn == self.bot, "secondsLeft": max(0, int(self.left(self.bot) / 1000)), "opponent": {"id": "human", "username": "Human"}}}
+                                              "isMyTurn": self.board.turn == self.bot, "secondsLeft": max(0, int(self.left(self.bot) / 1000)), "opponent": {"id": self.who.lower(), "username": self.who}}}
 
     def tell(self, what):
         for q in list(self.streams):
@@ -135,8 +137,10 @@ class Table:
 
 
 class Site:
-    def __init__(self, latency=0.0, running=(), bots=(), limit=False):
-        self.latency, self.bots, self.limit = latency, bots, limit
+    def __init__(self, latency=0.0, running=(), bots=(), limit=False, start_delay=0.0):
+        self.latency, self.bots, self.limit, self.start_delay = latency, bots, limit, start_delay
+        self.most = 0                                   # games at the same time
+        self.broken = 0                                 # so many times the event stream answers with half an error page
         self.tables, self.challenges, self.wrong, self.declined, self.asked, self.posts = {}, {}, [], {}, [], []
         self.stream, self.open, self.silent_until, self.closed, self.event_streams = None, 0, 0.0, False, 0
         self.lock = threading.RLock()
@@ -199,6 +203,11 @@ class Site:
                     return
                 path = urlsplit(self.path).path
                 if path == "/api/stream/event":
+                    if site.broken:
+                        site.broken -= 1
+                        self.wfile.write(b"HTTP/1.1 502 Bad Gateway\r\nTransfer-Encoding: chunked\r\n\r\n100\r\n<html>half a page")
+                        self.close_connection = True
+                        return
                     with site.lock:
                         if site.stream:
                             site.stream.put("cut")
@@ -266,8 +275,8 @@ class Site:
             if self.stream:
                 self.stream.put(what)
 
-    def ask(self, name, plays=None, limit=60, increment=0, kind="clock", variant="standard", rated=False, fen=None):
-        c = {"id": name, "challenger": {"id": "human", "name": "Human", "rating": 1601}, "destUser": {"id": ME, "name": "ARKIS_test"}, "variant": {"key": variant}, "rated": rated,
+    def ask(self, name, plays=None, limit=60, increment=0, kind="clock", variant="standard", rated=False, fen=None, title=None):
+        c = {"id": name, "challenger": {"id": "human", "name": "Human", "title": title, "rating": 1601}, "destUser": {"id": ME, "name": "ARKIS_test"}, "variant": {"key": variant}, "rated": rated,
              "timeControl": {"type": kind, "limit": limit, "increment": increment, "show": f"{limit // 60}+{increment}"} if kind == "clock" else {"type": kind}, "direction": "in"}
         if fen:
             c["initialFen"] = fen
@@ -277,6 +286,7 @@ class Site:
 
     def begin(self, name, **how):
         self.tables[name] = t = Table(self, name, **how)
+        self.most = max(self.most, sum(x.status == "started" for x in self.tables.values()))
         self.event(t.start())
 
     def post(self, path, form):
@@ -290,9 +300,13 @@ class Site:
                 return 404, {"error": "Challenge not found"}
             if what == "decline":
                 self.declined[name] = form.get("reason")
+            elif what == "accept" and self.limit and c["challenger"].get("title") == "BOT":
+                self.silent_until = time.monotonic() + 1.9
+                return 429, {"error": "You played 100 games against other bots today, please wait before challenging another bot.", "ratelimit": {"key": "bot.vsBot.day", "seconds": 7200}}
             elif what == "accept":
                 clock = c["timeControl"]
-                self.begin(name, **{"bot_is": True, "initial": clock["limit"], "increment": clock["increment"], "fen": c.get("initialFen"), **c["_plays"]})
+                how = {"bot_is": True, "initial": clock["limit"], "increment": clock["increment"], "fen": c.get("initialFen"), **c["_plays"]}
+                threading.Timer(self.start_delay, lambda: self.begin(name, **how)).start() if self.start_delay else self.begin(name, **how)
             return 200, {"ok": True}
         if path[:2] == ["api", "challenge"]:
             who, name = path[2], f"mine{len(self.asked):04}"
@@ -307,8 +321,8 @@ class Site:
             self.event({"type": "challenge", "challenge": c})
             if who == "Refuser":
                 self.event({"type": "challengeDeclined", "challenge": {**c, "declineReason": "This is not the right time for me, please ask again later.", "declineReasonKey": "later"}})
-            elif who == "Player":
-                threading.Timer(0.5, lambda: self.begin(name, bot_is=False, initial=180, increment=2, resign=7, title="BOT")).start()
+            elif who.startswith("Player"):
+                threading.Timer(0.5, lambda: self.begin(name, bot_is=False, initial=180, increment=2, resign=7 if who == "Player" else 15, title="BOT", who=who)).start()
             return 200, c
         t = self.tables.get(path[3]) if path[:3] == ["api", "bot", "game"] else None
         if not t:
@@ -361,7 +375,7 @@ class Run:
     def __init__(self, site, *settings, key=KEY):
         self.site, self.lines = site, []
         self.folder = Path(tempfile.mkdtemp(prefix="arkis_bot_"))
-        sets = [x for s in ("threads=1", "seek=0", f"engine={ENGINE}", *settings) for x in ("--set", s)]
+        sets = [x for s in ("threads=1", "seek=0", "games=1", f"engine={ENGINE}", *settings) for x in ("--set", s)]
         self.p = subprocess.Popen([sys.executable, str(HERE / "bot.py"), "--site", site.url, "--folder", str(self.folder), "--silence", "2", "--pace", "2", *sets], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT, encoding="utf-8", env={**os.environ, "LICHESS_BOT_KEY": key}, creationflags=QUIET)
         threading.Thread(target=lambda: self.lines.extend(x.rstrip() for x in self.p.stdout), daemon=True).start()
@@ -419,7 +433,7 @@ def whole_game():
     g = r.games()
     marks = sum("%eval" in n.comment and "%clk" in n.comment for n in g[0].mainline()) if g else 0
     return f"{t.status}, {t.ply()} half moves, {left:.1f} s left, {marks} moves with score and clock; {next((x for x in r.lines if 'Game against' in x), '')}", {
-        "not lost on time": t.status != "outoftime" or t.winner is True, "saved": len(g) == 1 and g[0].headers["Result"] == t.board.result(claim_draw=True) or t.status == "outoftime",
+        "saved to the last move": bool(g) and len(list(g[0].mainline())) == t.ply(), "not lost on time": t.status != "outoftime" or t.winner is True, "saved": len(g) == 1 and g[0].headers["Result"] == t.board.result(claim_draw=True) or t.status == "outoftime",
         "scores and clocks kept": marks > 5, "guesses replies": r.says("it expected") and not r.says("expected 0 of"), "ends when told": fine, "longest wait under 8 s": max(t.waits) < 8000}
 
 
@@ -431,6 +445,7 @@ def drops():
     r.until(lambda: "drops001" in s.tables, 10)
     t = s.tables["drops001"]
     r.until(lambda: t.ply() > 12, 40)
+    s.broken = 2
     s.stream.put("cut")
     r.until(lambda: t.status != "started", 80)
     r.until(lambda: s.event_streams > 1, 10)
@@ -481,7 +496,7 @@ def two_in_a_row():
     r.until(lambda: "secon001" in s.tables and s.tables["secon001"].status != "started", 40)
     r.until(lambda: len(r.games()) == 2, 5)
     fine = r.end()
-    return f"{len(r.games())} games", {"both won": [g.headers["Result"] for g in r.games()] == ["0-1", "1-0"], "ends when told": fine}
+    return f"{len(r.games())} games", {"both won": sorted(g.headers["Result"] for g in r.games()) == ["0-1", "1-0"], "ends when told": fine}
 
 
 def draws():
@@ -533,6 +548,78 @@ def day_limit():
     time.sleep(7)                                           # its pace here is a question every two seconds
     fine = r.end()
     return f"asked {[x[0] for x in s.asked]}", {"doesn't ask again": len(s.asked) == 1, "says so": r.says("next challenge in 120 minutes"), "ends when told": fine}
+
+
+def bot_limit():
+    s = Site(limit=True)
+    r = Run(s)
+    online(r)
+    s.ask("abot0001", title="BOT")
+    r.until(lambda: r.says("100 games"), 10)
+    s.ask("human001", {"resign": 6})                        # in the middle of the pause
+    r.until(lambda: "human001" in s.tables and s.tables["human001"].status != "started", 30)
+    r.until(lambda: r.says("Game against"), 10)
+    s.ask("abot0002", title="BOT")
+    r.until(lambda: "abot0002" in s.declined, 10)
+    fine = r.end()
+    return str(s.declined), {"plays the human after the pause": "human001" in s.tables, "no more bots today": s.declined.get("abot0002") == "later", "ends when told": fine}
+
+
+def leaves_late():
+    s = Site(start_delay=1.0)
+    r = Run(s)
+    online(r)
+    s.ask("late0001", {"resign": 8})
+    r.until(lambda: r.says("accepted"), 10)
+    fine = r.end(seconds=40)                                # told to leave before the game has begun
+    t = s.tables.get("late0001")
+    return t and f"{t.status}, {t.ply()} half moves", {"played the game it had accepted": bool(t) and t.status == "resign" and t.ply() >= 8, "ends when told": fine}
+
+
+def same_state():
+    class Nobody:                                           # takes the place of Lichess and of the engine
+        lag, quiet_for, said = 0.1, 0.0, []
+
+        def __getattr__(self, name):
+            return lambda *a, **k: self.said.append((name, *a))
+    nobody = Nobody()
+    g = player.Game(nobody, {"gameId": "castled1"}, ME, None, Path("."), lambda *a: None, lambda words: None)
+    g.engine = nobody
+    state = {"type": "gameState", "moves": "e2e4 e7e5 g1f3 b8c6 f1c4 g8f6 e1h1 f8c5", "wtime": 20000, "btime": 20000, "winc": 0, "binc": 0, "status": "started"}
+    g._message({"type": "gameFull", "id": "castled1", "white": {"id": ME}, "black": {"id": "human"}, "initialFen": chess.STARTING_FEN, "clock": {"initial": 20000, "increment": 0}, "state": state}, 0.0)
+    g.turn_began -= 15
+    g._message({**state, "bdraw": True}, 0.0)
+    searches = [x for x in nobody.said if x[0] == "send" and str(x[1]).startswith("go ")]
+    return f"{g.left():.1f} s left, {len(searches)} search", {"the clock goes on after a draw offer": 4.5 < g.left() < 5.5, "it goes on thinking": len(searches) == 1, "castled": g.board.king(True) == chess.G1}
+
+
+def several():
+    s = Site()
+    r = Run(s, "games=3", "threads=6")
+    online(r)
+    for i in range(5):
+        s.ask(f"many{i:04}", {"bot_is": bool(i % 2), "resign": 16 + 4 * i})
+    r.until(lambda: len(s.declined) == 2 and len(s.tables) == 3, 15)
+    first = dict(s.declined)
+    r.until(lambda: s.tables["many0000"].status != "started" and r.says("Game against"), 40)
+    s.ask("more0001", {"bot_is": True, "resign": 8})            # a place is free again
+    r.until(lambda: len(s.tables) == 4 and all(t.status != "started" for t in s.tables.values()), 70)
+    r.until(lambda: len(r.games()) == 4, 10)
+    fine = r.end()
+    shares = {x.split()[2] for x in r.lines if "ARKIS takes" in x}
+    return f"{s.most} at once, declined {first}, {len(r.games())} saved, threads a game {sorted(shares)}", {
+        "three at once, not more": s.most == 3, "two declined": first == {"many0003": "later", "many0004": "later"}, "all played and won": all(t.status == "resign" and t.winner == t.bot for t in s.tables.values()),
+        "all saved": len(r.games()) == 4, "they share the threads": shares <= {"6", "3", "2"} and "2" in shares, "ends when told": fine}
+
+
+def seek_more():
+    s = Site(bots=("Player1", "Player2", "Player3"))
+    r = Run(s, "seek=1", "clock=3+2", "games=2")
+    online(r)
+    r.until(lambda: len(s.tables) >= 3 and sum(t.status != "started" for t in s.tables.values()) >= 2, 90)
+    fine = r.end(seconds=60)
+    names = [x[0] for x in s.asked]
+    return f"{s.most} at once, asked {names}", {"two at once": s.most == 2, "three different ones": names[:3] == ["Player1", "Player2", "Player3"] and len(names) == 3, "ends when told": fine}
 
 
 def twice():
@@ -599,11 +686,16 @@ def wrong_key():
     return str(r.lines), {"says so and ends": r.p.poll() is not None and r.says("No such token") and not r.says("Traceback")}
 
 
-TESTS = [whole_game, drops, bad_answers, challenges, two_in_a_row, draws, gone, seek, resume, dead_engine, no_engine, told_to_stop, wrong_key, day_limit, twice]
+TESTS = [whole_game, drops, bad_answers, challenges, two_in_a_row, draws, gone, seek, resume, dead_engine, no_engine, told_to_stop, wrong_key, day_limit, bot_limit, leaves_late, same_state, several, seek_more, twice]
 
 
 def main():
-    chosen = [t for t in TESTS if not sys.argv[1:] or t.__name__ in sys.argv[1:]]
+    words, at_once = sys.argv[1:], len(TESTS)
+    if "-j" in words:
+        i = words.index("-j")
+        at_once, words = int(words[i + 1]), words[:i] + words[i + 2:]
+    turn = threading.Semaphore(at_once)
+    chosen = [t for t in TESTS if not words or t.__name__ in words]
     results, runs = {}, {}
     make = Run.__init__
 
@@ -613,11 +705,13 @@ def main():
     Run.__init__ = remember
 
     def one(test):
+        turn.acquire()
         begun = time.monotonic()
         try:
             seen, must = test()
         except Exception:
             seen, must = traceback.format_exc(limit=3), {"no error in the test": False}
+        turn.release()
         r = runs.get(test.__name__)
         if r:
             r.site.closed = True

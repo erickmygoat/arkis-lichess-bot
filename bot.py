@@ -4,8 +4,10 @@ hands every game to player.Game. The window (window.pyw) starts it; without the 
 
     python lichess_bot/bot.py                 with the key the window has kept; "offline" + Enter ends it after the game
 
+It plays several games at once if it may; each has an engine of its own, and they share the PC evenly.
+
 Lichess's rules for bots are kept here (https://lichess.org/api): only challenges, never faster than half a minute, one
-question at a time, and challenges of its own a minute apart, more when the day gets long.
+question at a time, and challenges of its own half a minute apart, more when the day gets long.
 """
 from __future__ import annotations
 
@@ -36,7 +38,8 @@ ENGINE_OPTIONS = HERE / "engine_options.txt"        # further UCI options for th
 GAMES = ROOT / "games" / "lichess"
 APP_SETTINGS = ROOT / "chess_engine" / "app" / "settings.ini"
 FASTEST, SLOWEST, MOST_INCREMENT = 60, 3600, 60     # seconds: 1+0 is the fastest it takes, an hour each the slowest
-PACE = 60                                           # seconds between two challenges of its own; a minute more for every 50 a day
+PACE = 30                                           # seconds between two challenges of its own; as much again for every 50 a day
+SAME_AGAIN = 2 * 3600                               # seconds until it asks the same bot again
 
 
 @dataclass
@@ -44,7 +47,8 @@ class Settings:
     rated: bool = False             # also games that count for the rating
     seek: bool = True               # challenges other bots when nobody challenges it
     clock: str = "3+2"              # of its own challenges: minutes + seconds a move
-    threads: int = 0                # 0: ARKIS decides, by what the PC can spare
+    games: int = 4                  # at once
+    threads: int = 0                # for all games together; 0: ARKIS decides, by what the PC can spare
     level: int = 2500               # its own guess of its strength among Lichess's bots; every game against one corrects it
     engine: str = ""                # another UCI engine instead of ARKIS
 
@@ -62,26 +66,33 @@ class Settings:
 
 
 # ---- how much of the PC it takes: what the others leave ----------------------------------------------------------------
-def busy_threads(seconds: float = 0.4) -> float:
-    """How many of the processor's threads are busy now (measured while ARKIS itself rests)."""
+def busy_threads(ours: list[Engine], seconds: float = 0.4) -> float:
+    """How many of the processor's threads other programs keep busy now. `ours`: ARKIS's engines, which don't count."""
+    kernel32, value = ctypes.windll.kernel32, lambda t: t.dwHighDateTime << 32 | t.dwLowDateTime
+
     def times():
-        idle, kernel, user = wintypes.FILETIME(), wintypes.FILETIME(), wintypes.FILETIME()
-        ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user))
-        return [t.dwHighDateTime << 32 | t.dwLowDateTime for t in (idle, kernel, user)]
+        idle, kernel, user = (wintypes.FILETIME() for _ in range(3))
+        kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user))
+        mine = 0
+        for engine in ours:
+            t = [wintypes.FILETIME() for _ in range(4)]         # begun, ended, kernel, user
+            if kernel32.GetProcessTimes(wintypes.HANDLE(int(engine.process._handle)), *(ctypes.byref(x) for x in t)):
+                mine += value(t[2]) + value(t[3])
+        return value(idle) + mine, value(kernel) + value(user)  # the kernel's time includes the idle time
     a = times()
     time.sleep(seconds)
-    idle, kernel, user = (y - x for x, y in zip(a, times()))        # the kernel's time includes the idle time
-    return (os.cpu_count() or 1) * max(0.0, 1 - idle / max(1, kernel + user))
+    free, whole = (y - x for x, y in zip(a, times()))
+    return (os.cpu_count() or 1) * max(0.0, 1 - free / max(1, whole))
 
 
-def spare_threads() -> int:
+def spare_threads(ours: list[Engine]) -> int:
     most = os.cpu_count() or 1
     try:                                                             # the app has measured how many threads are best on this PC
         kept = dict(x.split("=", 1) for x in APP_SETTINGS.read_text(encoding="utf-8-sig").splitlines() if "=" in x)
         most = min(most, int(kept.get("threads", 0)) or most)
     except (OSError, ValueError):
         pass
-    return max(1, min(most, (os.cpu_count() or 1) - math.ceil(busy_threads() - 0.25)))
+    return max(1, min(most, (os.cpu_count() or 1) - math.ceil(busy_threads(ours) - 0.25)))
 
 
 def spare_memory() -> int:
@@ -134,26 +145,28 @@ class Bot(threading.Thread):
         self.leaving = False
         self.connected = False
         self.games: dict[str, Game] = {}
-        self.engines: dict[str, Engine] = {}            # by game; "" is the one that rests
+        self.engines: dict[str, Engine] = {}            # by game
+        self.resting: list[Engine] = []
         self.engines_lock = threading.Lock()
-        self.coming: tuple[str, float] | None = None    # a challenge it accepted; its game hasn't begun yet
+        self.threads = self.memory = 0                  # what all games together may take (threads, MB)
+        self.coming: dict[str, float] = {}              # challenges it accepted, and when; their games haven't begun yet
         self.mine: tuple[str, float, str] | None = None # a challenge it sent: id, when, to whom
         self.waiting: list[dict] = []                   # challenges that came while its own was open
         self.shy: dict[str, float] = {}                 # bots that didn't want to play, and until when it leaves them alone
         self.bots: list[dict] = []
         self.bots_at = -1e9
         self.next_seek = 0.0
+        self.no_bots_until = 0.0                        # Lichess's limit of games against other bots is reached until then
         self.won = self.drawn = self.lost = 0
         self.said_state = ""
 
     # ---- from the window -------------------------------------------------------------------------------------------------
     def go_offline(self, at_once: bool = False):
-        """After the running game; at_once: the game is given up."""
+        """After the running games; at_once: they are given up."""
         self.box.put(("leave", at_once))
 
-    def give_up(self):
-        """The running game only."""
-        self.box.put(("resign", None))
+    def give_up(self, game: str):
+        self.box.put(("resign", game))
 
     # ---- its voice ---------------------------------------------------------------------------------------------------------
     def log(self, words: str):
@@ -174,8 +187,9 @@ class Bot(threading.Thread):
             self.box.put(("over", what))
 
     def _state(self):
-        if self.games:
-            words = "Playing. After this game it goes offline." if self.leaving else "Playing."
+        n = len(self.games)
+        if n:
+            words = ("Playing." if n == 1 else f"Playing {n} games.") + (f" After {'this game' if n == 1 else 'them'} it goes offline." if self.leaving else "")
         elif not self.connected:
             words = "No connection to Lichess. It keeps trying."
         elif self.coming:
@@ -197,7 +211,8 @@ class Bot(threading.Thread):
             self.tell_out("state", "It is already online in another window.")
             return self.tell_out("offline", None)
         try:
-            self.engines[""] = self._new_engine()               # before anybody can challenge it
+            self.memory = spare_memory()
+            self.resting.append(self._new_engine())             # before anybody can challenge it
         except OSError as e:
             alone.close()
             self.log(f"The engine doesn't work: {e}")
@@ -207,7 +222,7 @@ class Bot(threading.Thread):
         threading.Thread(target=self._listen, daemon=True).start()
         self.log(f"@{self.me.get('username')} goes online")
         try:
-            while not (self.leaving and not self.games):
+            while not (self.leaving and not self.games and not self.coming):
                 try:
                     kind, what = self.box.get(timeout=0.25)
                 except queue.Empty:
@@ -226,7 +241,10 @@ class Bot(threading.Thread):
                 self._state()
         finally:
             self.stop.set()
-            for engine in self.engines.values():
+            engines = [*self.engines.values(), *self.resting]
+            for engine in engines:
+                engine.send("quit")                     # all at the same time
+            for engine in engines:
                 engine.close()
             alone.close()
             ctypes.windll.kernel32.SetThreadExecutionState(0x80000000)
@@ -250,6 +268,8 @@ class Bot(threading.Thread):
                 wait = max(wait, self.api.quiet_for + 1)
             except Unreachable:
                 pass
+            except Exception as e:                      # never online but deaf
+                self.box.put(("trouble", f"{type(e).__name__}: {e}"))
             self.connected = False
             self.stop.wait(wait)
             wait = min(60.0, wait * 2)
@@ -275,11 +295,17 @@ class Bot(threading.Thread):
         if at_once:
             self._on_resign(None)
 
-    def _on_resign(self, _):
+    def _on_resign(self, name: str | None):
         for game in self.games.values():
-            game.resign()
+            if name in (None, game.id):
+                game.resign()
 
     # ---- challenges ------------------------------------------------------------------------------------------------------------
+    @property
+    def room(self) -> int:
+        """How many more games it may begin."""
+        return self.settings.games - len(self.games) - len(self.coming)
+
     def why_not(self, c: dict) -> str | None:
         """Lichess's word for the reason it says no to a challenge; None: it plays."""
         clock, variant = c.get("timeControl") or {}, (c.get("variant") or {}).get("key", "standard")
@@ -302,7 +328,9 @@ class Bot(threading.Thread):
             return "tooSlow"
         if c.get("rated") and not self.settings.rated:
             return "casual"
-        return "later" if self.games or self.coming else None
+        if (c.get("challenger") or {}).get("title") == "BOT" and time.monotonic() < self.no_bots_until:
+            return "later"
+        return "later" if self.room < 1 else None
 
     def _on_challenge(self, message: dict):
         c = message["challenge"]
@@ -315,19 +343,31 @@ class Bot(threading.Thread):
         if no:
             self.log(f"{words}: declined ({no})")
             self.api.decline(c["id"], no)
-        elif self.mine:
+        elif self.mine and self.room < 2:               # the last place is for whoever is first
             self.waiting.append(c)
         else:
             self.log(f"{words}: accepted")
             self._accept(c)
 
     def _accept(self, c: dict):
-        self.coming = (c["id"], time.monotonic())
+        self.coming[c["id"]] = time.monotonic()
         try:
             self.api.accept(c["id"])
-        except LichessError as e:                       # taken back in the meantime
-            self.coming = None
+        except LichessError as e:                       # taken back in the meantime, or a limit
+            self.coming.pop(c["id"], None)
             self.log(f"Lichess: {e}")
+            if e.status == 429:
+                self._limit(e)
+                if (c.get("challenger") or {}).get("title") != "BOT":
+                    self.waiting.append(c)              # right after the pause
+
+    def _limit(self, e: LichessError) -> float:
+        """How many seconds Lichess wants it to wait. A bot may play 100 games a day against other bots."""
+        limit = e.answer.get("ratelimit")
+        seconds = float(limit.get("seconds") or 0) if isinstance(limit, dict) else 0.0
+        if e.status == 429 and seconds:
+            self.no_bots_until = time.monotonic() + seconds
+        return seconds
 
     def _on_challengeCanceled(self, message: dict):
         self.waiting = [c for c in self.waiting if c["id"] != message["challenge"]["id"]]
@@ -353,23 +393,33 @@ class Bot(threading.Thread):
         path = Path(self.settings.engine) if self.settings.engine else ENGINE
         if not path.is_file():
             raise OSError(f"there is no engine at {path}")
-        return Engine(path, {"Hash": 64 if self.settings.threads else spare_memory()})
+        return Engine(path, {"Hash": self._hash()})
+
+    def _hash(self) -> int:
+        return 64 if self.settings.threads else max(16, self.memory // max(1, self.settings.games) >> 4 << 4)
+
+    def share(self) -> int:
+        """Threads for each game: they share the PC evenly, and one that plays alone has all of it."""
+        return max(1, self.threads // max(1, len(self.games)))
 
     def _on_gameStart(self, message: dict):
         start = message["game"]
         name = start.get("gameId") or start["id"]
         if name in self.games:
             return
-        self.coming = None
-        if self.mine:
-            if self.mine[0] != name:
-                self._cancel()
+        self.coming.pop(name, None)
+        if self.mine and self.mine[0] == name:
             self.mine = None
-        waiting, self.waiting = self.waiting, []
-        self.games[name] = game = Game(self.api, start, self.me["id"], lambda broken: self._engine(name, broken), self.folder, self._tell, self.log)
+        self.shy[(start.get("opponent") or {}).get("id") or ""] = time.monotonic() + SAME_AGAIN
+        self.games[name] = game = Game(self.api, start, self.me["id"], lambda broken: self._engine(name, broken), self.folder, self._tell, self.log, self.share)
         game.start()
-        for c in waiting:
-            self.api.decline(c["id"], "later")
+        if self.room < 1:
+            waiting, self.waiting = self.waiting, []
+            if self.mine:
+                self._cancel()
+                self.mine = None
+            for c in waiting:
+                self.api.decline(c["id"], "later")
 
     def _on_gameFinish(self, message: dict):
         game = self.games.get(message["game"].get("gameId") or message["game"].get("id"))
@@ -380,10 +430,8 @@ class Bot(threading.Thread):
         self.games.pop(game.id, None)
         with self.engines_lock:
             engine = self.engines.pop(game.id, None)
-            if engine and engine.alive and "" not in self.engines:
-                self.engines[""] = engine
-            elif engine:
-                engine.close()
+            if engine:
+                self.resting.append(engine)             # _time_passes closes it if there are more than needed
         mine = {"1-0": 1, "0-1": -1, "1/2-1/2": 0}.get(game.result)
         if mine is not None:
             mine = mine if game.side == chess.WHITE else -mine
@@ -408,17 +456,17 @@ class Bot(threading.Thread):
             if broken:
                 broken.close()
                 self.engines.pop(name, None)
-            engine = self.engines.pop(name, None) or self.engines.pop("", None)
-            rests = not any(k for k in self.engines)
-        threads = self.settings.threads or (max(1, spare_threads() // max(1, len(self.games))) if rests else 2)
+            engine = self.engines.pop(name, None) or (self.resting.pop() if self.resting else None)
+            others = list(self.engines.values())
+        self.threads = self.settings.threads or spare_threads(others)
         if not engine or not engine.alive:
             try:
                 engine = self._new_engine()
             except OSError as e:                        # once more: the PC may just have been too busy
                 self.log(f"the engine didn't start ({e}), trying again")
                 engine = self._new_engine()
-        engine.set({"Threads": threads, "Ponder": True, **engine_options()})
-        self.log(f"ARKIS takes {threads} threads and {engine.options.get('Hash', '?')} MB")
+        engine.set({"Hash": self._hash(), "Threads": self.share(), "Ponder": True, **engine_options()})
+        self.log(f"ARKIS takes {engine.options.get('Threads', '?')} threads and {engine.options.get('Hash', '?')} MB for this game")
         with self.engines_lock:
             self.engines[name] = engine
         return engine
@@ -426,15 +474,19 @@ class Bot(threading.Thread):
     # ---- looking for opponents ---------------------------------------------------------------------------------------------------
     def _time_passes(self):
         now = time.monotonic()
-        if self.coming and now > self.coming[1] + 20:
-            self.coming = None
+        self.coming = {c: since for c, since in self.coming.items() if now < since + 20}
+        with self.engines_lock:
+            many = self.resting and len(self.engines) + len(self.resting) > max(1, self.settings.games) or self.resting and not self.resting[-1].alive
+            extra = self.resting.pop() if many else None
+        if extra:
+            extra.close()
         if self.mine and now > self.mine[1] + 22:       # Lichess lets a challenge lapse after 20 seconds
             self.log(f"{self.mine[2]} didn't answer")
             self._cancel()
             self._leave_alone(3600)
-        if self.leaving or self.games or self.coming or self.mine or not self.connected:
+        if self.leaving or self.room < 1 or self.mine or not self.connected:
             return
-        if self.waiting:
+        if self.waiting and not self.api.quiet_for:
             c = self.waiting.pop(0)
             self.log(f"{(c.get('challenger') or {}).get('name')} still waits: accepted")
             return self._accept(c)
@@ -448,8 +500,9 @@ class Bot(threading.Thread):
         speed = speed_of(minutes * 60, increment)
         if now > self.bots_at + 600:
             self.bots, self.bots_at = self.api.online_bots(), now
+        playing = {self.me.get("id"), *(g.opponent.get("id") for g in list(self.games.values()))}
         fitting = [(abs(p["rating"] - self.settings.level) + random.uniform(0, 150), b, p["rating"]) for b in self.bots
-                   if b.get("id") != self.me.get("id") and self.shy.get(b.get("id", ""), 0) < now
+                   if b.get("id") not in playing and self.shy.get(b.get("id", ""), 0) < now
                    and (p := (b.get("perfs") or {}).get(speed)) and p.get("games", 0) > 20 and not b.get("disabled")]
         if not fitting:
             self.next_seek = now + 300
@@ -462,13 +515,13 @@ class Bot(threading.Thread):
             self.log(f"asks {bot['username']} ({rating}) for a game, {self.settings.clock}")
         except LichessError as e:
             self.log(f"{bot['username']} can't be asked: {e}")
-            limit = e.answer.get("ratelimit")           # a bot may play 100 games a day against other bots
-            seconds = float(limit.get("seconds") or 0) if isinstance(limit, dict) else 0
+            seconds = self._limit(e)
             if e.status == 429:                         # ARKIS itself has reached it, or asked too often: a real pause
                 self.next_seek = now + max(900, seconds)
                 self.log(f"next challenge in {(self.next_seek - now) / 60:.0f} minutes; it can still be challenged")
-            else:                                       # the other one has, or doesn't take challenges
+            else:                                       # the other one has, or doesn't take challenges: somebody else, soon
                 self.shy[bot["id"]] = now + (seconds or 24 * 3600)
+                self.next_seek = min(self.next_seek, now + 10)
 
 
 def main():

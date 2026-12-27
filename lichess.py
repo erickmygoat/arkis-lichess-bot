@@ -166,7 +166,10 @@ class Lichess:
             except (OSError, http.client.HTTPException) as e:
                 raise Unreachable(f"no answer from Lichess ({type(e).__name__})") from None
             if answer.status != 200:
-                data = answer.read(4000).decode("utf-8", "replace")
+                try:
+                    data = answer.read(4000).decode("utf-8", "replace")
+                except (OSError, http.client.HTTPException):
+                    data = ""                           # cut off in the middle; the number says enough
                 if answer.status == 429:
                     self._quiet_until = time.monotonic() + self.silence
                 try:
