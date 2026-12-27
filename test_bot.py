@@ -593,6 +593,41 @@ def same_state():
     return f"{g.left():.1f} s left, {len(searches)} search", {"the clock goes on after a draw offer": 4.5 < g.left() < 5.5, "it goes on thinking": len(searches) == 1, "castled": g.board.king(True) == chess.G1}
 
 
+def no_clock():
+    class Nobody:
+        lag, quiet_for, said = 0.1, 0.0, []
+
+        def __getattr__(self, name):
+            return lambda *a, **k: self.said.append((name, *a))
+    nobody, seen = Nobody(), {}
+    g = player.Game(nobody, {"gameId": "noclock1"}, ME, None, Path("."), lambda *a: None, lambda words: None)
+    g.engine = nobody
+    state = {"type": "gameState", "moves": "e2e4 e7e5", "wtime": 2 ** 31 - 1, "btime": 2 ** 31 - 1, "winc": 0, "binc": 0, "status": "started"}
+    g._message({"type": "gameFull", "id": "noclock1", "white": {"id": ME}, "black": {"aiLevel": 8}, "initialFen": "startpos", "state": state}, 0.0)
+    think = f"go movetime {player.LONGEST * 1000}"
+    info = lambda move, score="cp 20": g._engine_said(nobody, f"info depth 9 score {score} nodes 100 nps 100 pv {move} b8c6")
+
+    def when(name, thought, since):                         # it has thought for so long, and liked this move for so long
+        nobody.said.clear()
+        g.search.begun, g.search.since, g.search.stopped = (now := time.monotonic()) - thought, now - since, None
+        g._time_passes()
+        seen[name] = any(x[:2] == ("send", "stop") for x in nobody.said)
+    asked = [x[1] for x in nobody.said if x[0] == "send" and str(x[1]).startswith("go ")]
+    info("g1f3")
+    when("clear, too early", 4.5, 4.4)
+    when("clear", 5.5, 5.4)
+    when("changed its mind", 20, 10)
+    since = g.search.since
+    info("g1f3")
+    same = g.search.since == since                          # the same move again doesn't count as a change
+    when("settled again", 42, 32)
+    info("f1c4", "mate 3")
+    changed = g.search.since > since
+    when("sees a mate", 2, 1.8)
+    return str({k: "moves" if v else "thinks on" for k, v in seen.items()}), {
+        "asks for the longest time": asked == [think], "decides itself": list(seen.values()) == [False, True, False, True, True], "knows when it changed its mind": same and changed}
+
+
 def several():
     s = Site()
     r = Run(s, "games=3", "threads=6")
@@ -686,7 +721,7 @@ def wrong_key():
     return str(r.lines), {"says so and ends": r.p.poll() is not None and r.says("No such token") and not r.says("Traceback")}
 
 
-TESTS = [whole_game, drops, bad_answers, challenges, two_in_a_row, draws, gone, seek, resume, dead_engine, no_engine, told_to_stop, wrong_key, day_limit, bot_limit, leaves_late, same_state, several, seek_more, twice]
+TESTS = [whole_game, drops, bad_answers, challenges, two_in_a_row, draws, gone, seek, resume, dead_engine, no_engine, told_to_stop, wrong_key, day_limit, bot_limit, leaves_late, same_state, no_clock, several, seek_more, twice]
 
 
 def main():

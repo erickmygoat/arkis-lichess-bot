@@ -25,7 +25,7 @@ BELOW_NORMAL, NO_WINDOW = 0x4000, 0x08000000
 ENDED = {"mate": "checkmate", "resign": "resignation", "stalemate": "stalemate", "timeout": "the other side left", "draw": "draw",
          "outoftime": "time", "cheat": "cheating found by Lichess", "noStart": "no first move", "aborted": "aborted",
          "unknownFinish": "unknown", "insufficientMaterialClaim": "draw", "variantEnd": "variant rule"}
-NO_CLOCK = 8                            # seconds a move in a game without a clock
+SHORTEST, LONGEST = 5, 90               # seconds a move in a game without a clock; how long exactly, it decides itself (see _sure)
 DRAW_FROM, DRAW_SCORE = 40, 10          # it takes a draw from half move 40 on, if it isn't better than this (centipawns)
 
 
@@ -104,6 +104,9 @@ class Search:
     def __init__(self, ply: int, ponder: str | None, until: float):
         self.ply, self.ponder, self.until = ply, ponder, until      # until: when it must have answered (monotonic seconds)
         self.stopped = None
+        self.begun = self.since = time.monotonic()                  # since: how long the move it likes best has been the same one
+        self.choice: str | None = None
+        self.free = False                                           # no clock: it moves when it is sure
 
 
 class Game(threading.Thread):
@@ -340,7 +343,7 @@ class Game(threading.Thread):
         clock = self.full.get("clock") or {"initial": 60000, "increment": 0}
         left = self.left()
         if not ponder and (ply < 2 or not self.full.get("clock")):      # no clock runs yet, but Lichess ends a game that doesn't begin
-            seconds = min(5.0, max(0.3, (clock["initial"] + 40 * clock["increment"]) / 40000)) if self.full.get("clock") else NO_CLOCK
+            seconds = min(5.0, max(0.3, (clock["initial"] + 40 * clock["increment"]) / 40000)) if self.full.get("clock") else LONGEST
             self.engine.send(f"go movetime {int(seconds * 1000)}")
             until = time.monotonic() + seconds + 3
         else:
@@ -349,6 +352,7 @@ class Game(threading.Thread):
             self.engine.send(f"go {'ponder ' if ponder else ''}wtime {white} btime {black} winc {clock['increment']} binc {clock['increment']}")
             until = float("inf") if ponder else time.monotonic() + max(0.05, left - 0.25 - self.api.lag)
         self.search = Search(ply + bool(ponder), ponder, until)
+        self.search.free = not self.full.get("clock")
         self.asked.append(self.search)
         if not ponder:
             self.depth, self.line = 0, []
@@ -390,6 +394,8 @@ class Game(threading.Thread):
         self.score = chess.engine.PovScore(score, self.side)
         self.depth, self.speed, self.line = int(value("depth") or 0), int(value("nps") or 0), words[words.index("pv") + 1:]
         self.line_ply = self.search.ply
+        if self.line and self.line[0] != self.search.choice:
+            self.search.choice, self.search.since = self.line[0], time.monotonic()
         self._show()
 
     def _play(self, move: chess.Move):
@@ -434,6 +440,15 @@ class Game(threading.Thread):
         else:
             self._go(None)
 
+    def _sure(self, now: float) -> bool:
+        """Without a clock it thinks for as long as the move needs: until its choice has stood for three quarters of the time.
+        A clear move takes seconds; one it keeps changing its mind about takes up to LONGEST."""
+        s = self.search
+        thought, mate = now - s.begun, self.score is not None and s.choice and self.score.is_mate()
+        if self.board.legal_moves.count() == 1:
+            return thought > 0.5
+        return bool(s.choice) and thought >= (SHORTEST / 3 if mate else SHORTEST) and now - s.since >= 0.75 * thought
+
     # ---- time passes ---------------------------------------------------------------------------------------------------------
     def _time_passes(self):
         now, ply = time.monotonic(), len(self.board.move_stack)
@@ -442,6 +457,9 @@ class Game(threading.Thread):
         if self.over.is_set() or not self.full:
             return
         s = self.search
+        if s and s.free and s.stopped is None and self._sure(now):
+            self.engine.send("stop")
+            s.stopped = now
         if s and not s.ponder and now > s.until:
             if s.stopped is None:
                 self.engine.send("stop")

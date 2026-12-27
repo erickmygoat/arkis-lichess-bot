@@ -55,6 +55,7 @@ Change a setting with `--set NAME=VALUE`. You can use it more than once. The pro
 - Plays several games at once. A game that runs alone gets all the threads; when others begin, they share.
 - Challenges other bots if `seek` is on, normally one every half minute. It waits longer the more it has challenged that day, asks nobody twice within two hours, and stops when Lichess's daily limit is reached.
 - Thinks on the opponent's time.
+- In a game without a clock it decides itself how long a move needs: until its choice has stood for three quarters of the time, 5 to 90 seconds.
 - Carries on after a lost connection.
 - Starts the engine again if it crashes.
 - Checks the engine before it goes online, so that nobody waits for an engine that doesn't start.
