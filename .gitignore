@@ -1,0 +1,17 @@
+data/
+games/
+__pycache__/
+*.pyc
+*.bin
+*.exe
+*.log
+.env
+.env.*
+*.key
+*.pem
+*.lnk
+log*.txt
+settings.json
+engine_options.txt
+# local helper, not for publishing
+copy_from_project.py
