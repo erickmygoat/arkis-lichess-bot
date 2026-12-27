@@ -41,6 +41,7 @@ FASTEST, SLOWEST, MOST_INCREMENT = 60, 3600, 60     # seconds: 1+0 is the fastes
 PACE = 30                                           # seconds between two challenges of its own; as much again for every 50 a day
 SAME_AGAIN = 2 * 3600                               # seconds until it asks the same bot again
 NEVER = 14 * 24 * 3600                              # ... one that doesn't play other bots at all
+POWER = {"quiet": (4, 256), "balanced": (2, 768), "full": (1, None)}    # all games together: one in so many threads, at most so many MB
 
 
 @dataclass
@@ -50,6 +51,7 @@ class Settings:
     clock: str = "3+2"              # of its own challenges: minutes + seconds a move
     games: int = 4                  # at once
     threads: int = 0                # for all games together; 0: ARKIS decides, by what the PC can spare
+    power: str = "balanced"         # how much of the PC it may take: quiet, balanced or full; on battery always quiet
     level: int = 2500               # its own guess of its strength among Lichess's bots; every game against one corrects it
     engine: str = ""                # another UCI engine instead of ARKIS
 
@@ -105,6 +107,17 @@ def spare_memory() -> int:
     return max(16, min(s.all // 16, s.free // 3) >> 20 >> 4 << 4)
 
 
+def on_battery() -> bool:
+    s = (ctypes.c_ubyte * 12)()                                      # Windows' SYSTEM_POWER_STATUS; its first byte: 0 on battery
+    return bool(ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(s))) and s[0] == 0
+
+
+def allowance(power: str, threads: int, memory: int, cpus: int) -> tuple[int, int]:
+    """What all games together get of the threads and MB that are there to take, by the power setting."""
+    part, most = POWER.get(power, POWER["balanced"])
+    return max(1, min(threads, cpus // part)), min(memory, most or memory)
+
+
 def engine_options() -> dict:
     try:
         lines = [x.partition("=") for x in ENGINE_OPTIONS.read_text(encoding="utf-8").splitlines() if "=" in x and not x.startswith("#")]
@@ -150,6 +163,8 @@ class Bot(threading.Thread):
         self.resting: list[Engine] = []
         self.engines_lock = threading.Lock()
         self.threads = self.memory = 0                  # what all games together may take (threads, MB)
+        self.spare = (os.cpu_count() or 1, 0)           # what the PC could give, before the power setting
+        self.mode, self.powered, self.powered_at = "balanced", "", -1e9     # the power it goes by, the setting and time of that
         self.coming: dict[str, float] = {}              # challenges it accepted, and when; their games haven't begun yet
         self.mine: tuple[str, float, str] | None = None # a challenge it sent: id, when, to whom
         self.waiting: list[dict] = []                   # challenges that came while its own was open
@@ -212,7 +227,8 @@ class Bot(threading.Thread):
             self.tell_out("state", "It is already online in another window.")
             return self.tell_out("offline", None)
         try:
-            self.memory = spare_memory()
+            self.spare = (self.spare[0], spare_memory())
+            self._power()
             self.resting.append(self._new_engine())             # before anybody can challenge it
         except OSError as e:
             alone.close()
@@ -418,7 +434,24 @@ class Bot(threading.Thread):
         return Engine(path, {"Hash": self._hash()})
 
     def _hash(self) -> int:
-        return 64 if self.settings.threads else max(16, self.memory // max(1, self.settings.games) >> 4 << 4)
+        each = max(16, self.memory // max(1, self.settings.games) >> 4 << 4)
+        return min(64, each) if self.settings.threads else each
+
+    def _power(self):
+        """Looks at the setting and the battery, and sets what all games together may take."""
+        self.powered, self.powered_at = self.settings.power, time.monotonic()
+        self.mode = "quiet" if on_battery() else self.powered
+        before = self.memory
+        self.threads, self.memory = allowance(self.mode, *self.spare, os.cpu_count() or 1)
+        if self.memory < before:                        # resting engines still hold their larger tables
+            with self.engines_lock:
+                resting, self.resting = self.resting, []
+            for engine in resting:
+                engine.close()
+
+    def ponders(self) -> bool:
+        """Whether it thinks on the other side's time."""
+        return self.mode != "quiet"
 
     def share(self) -> int:
         """Threads for each game: they share the PC evenly, and one that plays alone has all of it."""
@@ -433,7 +466,7 @@ class Bot(threading.Thread):
         if self.mine and self.mine[0] == name:
             self.mine = None
         self.shy[(start.get("opponent") or {}).get("id") or ""] = time.monotonic() + SAME_AGAIN
-        self.games[name] = game = Game(self.api, start, self.me["id"], lambda broken: self._engine(name, broken), self.folder, self._tell, self.log, self.share)
+        self.games[name] = game = Game(self.api, start, self.me["id"], lambda broken: self._engine(name, broken), self.folder, self._tell, self.log, self.share, self.ponders)
         game.start()
         if self.room < 1:
             waiting, self.waiting = self.waiting, []
@@ -480,14 +513,15 @@ class Bot(threading.Thread):
                 self.engines.pop(name, None)
             engine = self.engines.pop(name, None) or (self.resting.pop() if self.resting else None)
             others = list(self.engines.values())
-        self.threads = self.settings.threads or spare_threads(others)
+        self.spare = (self.settings.threads or spare_threads(others), self.spare[1])
+        self._power()
         if not engine or not engine.alive:
             try:
                 engine = self._new_engine()
             except OSError as e:                        # once more: the PC may just have been too busy
                 self.log(f"the engine didn't start ({e}), trying again")
                 engine = self._new_engine()
-        engine.set({"Hash": self._hash(), "Threads": self.share(), "Ponder": True, **engine_options()})
+        engine.set({"Hash": self._hash(), "Threads": self.share(), "Ponder": self.ponders(), **engine_options()})
         self.log(f"ARKIS takes {engine.options.get('Threads', '?')} threads and {engine.options.get('Hash', '?')} MB for this game")
         with self.engines_lock:
             self.engines[name] = engine
@@ -502,6 +536,8 @@ class Bot(threading.Thread):
             extra = self.resting.pop() if many else None
         if extra:
             extra.close()
+        if self.games and (now > self.powered_at + 60 or self.powered != self.settings.power):
+            self._power()                               # the charger may be out, or the setting changed
         if self.mine and now > self.mine[1] + 22:       # Lichess lets a challenge lapse after 20 seconds
             self.log(f"{self.mine[2]} didn't answer")
             self._cancel()

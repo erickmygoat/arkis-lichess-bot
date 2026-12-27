@@ -643,9 +643,16 @@ def several():
     r.until(lambda: len(r.games()) == 4, 10)
     fine = r.end()
     shares = {x.split()[2] for x in r.lines if "ARKIS takes" in x}
+    most = bot.allowance("quiet" if bot.on_battery() else "balanced", 6, 0, os.cpu_count() or 1)[0]
     return f"{s.most} at once, declined {first}, {len(r.games())} saved, threads a game {sorted(shares)}", {
         "three at once, not more": s.most == 3, "two declined": first == {"many0003": "later", "many0004": "later"}, "all played and won": all(t.status == "resign" and t.winner == t.bot for t in s.tables.values()),
-        "all saved": len(r.games()) == 4, "they share the threads": shares <= {"6", "3", "2"} and "2" in shares, "ends when told": fine}
+        "all saved": len(r.games()) == 4, "they share the threads": shares <= {str(max(1, most // n)) for n in (1, 2, 3)} and str(max(1, most // 3)) in shares, "ends when told": fine}
+
+
+def power():
+    got = [bot.allowance(p, 24, 2048, 24) for p in ("quiet", "balanced", "full")]
+    return f"threads and MB: {got}", {"a quarter, half, all": got == [(6, 256), (12, 768), (24, 2048)],
+                                      "never more than is spare": bot.allowance("balanced", 3, 100, 24) == (3, 100), "one thread at least": bot.allowance("quiet", 1, 64, 2) == (1, 64)}
 
 
 def seek_more():
@@ -722,7 +729,7 @@ def wrong_key():
     return str(r.lines), {"says so and ends": r.p.poll() is not None and r.says("No such token") and not r.says("Traceback")}
 
 
-TESTS = [whole_game, drops, bad_answers, challenges, two_in_a_row, draws, gone, seek, resume, dead_engine, no_engine, told_to_stop, wrong_key, day_limit, bot_limit, leaves_late, same_state, no_clock, several, seek_more, twice]
+TESTS = [whole_game, drops, bad_answers, challenges, two_in_a_row, draws, gone, seek, resume, dead_engine, no_engine, told_to_stop, wrong_key, day_limit, bot_limit, leaves_late, same_state, no_clock, several, seek_more, twice, power]
 
 
 def main():

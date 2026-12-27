@@ -110,11 +110,13 @@ class Search:
 
 
 class Game(threading.Thread):
-    def __init__(self, api: Lichess, start: dict, me: str, engine, folder: Path, tell, log, share=lambda: None):
+    def __init__(self, api: Lichess, start: dict, me: str, engine, folder: Path, tell, log, share=lambda: None, ponders=lambda: True):
         """start: the "game" of Lichess's gameStart; engine(): gives an engine, engine(broken) a new one instead;
-        share(): how many threads this game may use now, while others may be running."""
+        share(): how many threads this game may use now, while others may be running;
+        ponders(): whether it may think on the other side's time."""
         super().__init__(daemon=True, name="game " + (start.get("gameId") or start["id"]))
         self.api, self.me, self.get_engine, self.folder, self.tell, self.log, self.share = api, me.lower(), engine, folder, tell, log, share
+        self.ponders = ponders
         self.id = start.get("gameId") or start["id"]
         self.seconds_left = start.get("secondsLeft")
         self.box: queue.Queue = queue.Queue()
@@ -326,7 +328,7 @@ class Game(threading.Thread):
             return
         if turn:
             self._go(None)
-        elif self.expected and self.sent and self.sent[0] == ply - 1 and self.full.get("clock"):
+        elif self.ponders() and self.expected and self.sent and self.sent[0] == ply - 1 and self.full.get("clock"):
             try:
                 if self.board.is_legal(guess := self.board.parse_uci(self.expected)):
                     self._go(guess.uci())
@@ -502,11 +504,11 @@ class Game(threading.Thread):
                 line.append(board.san(move))
                 board.push(move)
         score = self.score.white() if self.score else None              # as on Lichess: + White is better, - Black is
-        mine = self.score.pov(self.side).score(mate_score=10000) / 50 if self.score else 0      # x 2: Stockfish's scale
+        mine = self.score.pov(self.side).score(mate_score=10000) / 83 if self.score else 0      # x 1.2: Stockfish's scale
         return {"id": self.id, "fen": self.board.fen(), "last": self.board.peek().uci() if self.board.move_stack else None, "white_below": self.side,
                 "names": {c: self.name(c) for c in (True, False)}, "clock": dict(self.clock), "at": self.turn_began, "over": self.over.is_set(),
                 "runs": self.board.turn if ply > 1 and not self.over.is_set() else None, "clock_name": self.clock_name(), "rated": bool((self.full or {}).get("rated")),
-                "score": None if not score else f"mate in {abs(score.mate())}" if score.is_mate() else f"{score.score() / 50:+.1f}", "mine": mine,
+                "score": None if not score else f"mate in {abs(score.mate())}" if score.is_mate() else f"{score.score() / 83:+.1f}", "mine": mine,
                 "depth": self.depth, "speed": self.speed, "line": " ".join(line), "result": self.result, "reason": self.reason}
 
     def _show(self, now: bool = False):
