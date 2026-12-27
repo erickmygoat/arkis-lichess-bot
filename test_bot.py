@@ -535,9 +535,10 @@ def seek():
     fine = r.end()
     names = [x[0] for x in s.asked]
     level = json.loads((r.folder / "settings.json").read_text(encoding="utf-8"))["level"]
+    kept = json.loads((r.folder / "leave_alone.json").read_text(encoding="utf-8"))
     return f"asked {names}, own level now {level}", {
         "asked one after the other, nobody twice": names[:4] == ["Refuser", "Sleeper", "cancel", "Player"], "found a game": len(s.tables) >= 1,
-        "ends when told": fine}
+        "remembers who said no": {"refuser", "sleeper"} <= set(kept) and all(1800 < until - time.time() < 3700 for name, until in kept.items() if name != "player"), "ends when told": fine}
 
 
 def day_limit():

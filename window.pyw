@@ -442,7 +442,7 @@ class Window:
         if name == "games":
             self.arrange()
         elif self.bot and name in ("clock", "rated"):
-            self.bot.shy.clear()                        # who said no to the old kind of game may like the new one
+            self.bot.ask_again()
 
     def go_online(self):
         engine = Path(self.settings.engine) if self.settings.engine else bot.ENGINE

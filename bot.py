@@ -40,6 +40,7 @@ APP_SETTINGS = ROOT / "chess_engine" / "app" / "settings.ini"
 FASTEST, SLOWEST, MOST_INCREMENT = 60, 3600, 60     # seconds: 1+0 is the fastest it takes, an hour each the slowest
 PACE = 30                                           # seconds between two challenges of its own; as much again for every 50 a day
 SAME_AGAIN = 2 * 3600                               # seconds until it asks the same bot again
+NEVER = 14 * 24 * 3600                              # ... one that doesn't play other bots at all
 
 
 @dataclass
@@ -137,7 +138,7 @@ class Bot(threading.Thread):
     def __init__(self, api: Lichess, me: dict, settings: Settings, tell, data: Path = lichess.DATA, folder: Path = GAMES, pace: float = PACE):
         super().__init__(daemon=True, name="bot")
         self.api, self.me, self.settings, self.tell_out, self.folder, self.pace = api, me, settings, tell, folder, pace
-        self.settings_file, self.log_file = data / "settings.json", data / "log.txt"
+        self.settings_file, self.log_file, self.shy_file = data / "settings.json", data / "log.txt", data / "leave_alone.json"
         self.challenged: list[float] = []               # when it challenged somebody, today
         self.failures = 0                               # games in a row that broke off here
         self.box: queue.Queue = queue.Queue()
@@ -152,7 +153,7 @@ class Bot(threading.Thread):
         self.coming: dict[str, float] = {}              # challenges it accepted, and when; their games haven't begun yet
         self.mine: tuple[str, float, str] | None = None # a challenge it sent: id, when, to whom
         self.waiting: list[dict] = []                   # challenges that came while its own was open
-        self.shy: dict[str, float] = {}                 # bots that didn't want to play, and until when it leaves them alone
+        self.shy = self._load_shy()                     # bots that didn't want to play, and until when it leaves them alone
         self.bots: list[dict] = []
         self.bots_at = -1e9
         self.next_seek = 0.0
@@ -376,11 +377,32 @@ class Bot(threading.Thread):
         c = message["challenge"]
         if self.mine and c["id"] == self.mine[0]:
             self.log(f"{self.mine[2]} said no: {c.get('declineReason', 'no reason')}")
-            self._leave_alone(3600 if c.get("declineReasonKey") == "later" else 24 * 3600)
+            self._leave_alone({"later": 3600, "noBot": NEVER}.get(c.get("declineReasonKey"), 24 * 3600))
 
     def _leave_alone(self, seconds: float):
         self.shy[self.mine[2].lower()] = time.monotonic() + seconds
         self.mine = None
+        self._save_shy()
+
+    # Lichess lets it ask 200 a day, so it also remembers over the end of the program who doesn't want to be asked.
+    def _load_shy(self) -> dict[str, float]:
+        try:
+            kept = json.loads(self.shy_file.read_text(encoding="utf-8"))
+            return {name: time.monotonic() + until - time.time() for name, until in kept.items() if until > time.time()}
+        except (OSError, ValueError, TypeError, AttributeError):
+            return {}
+
+    def _save_shy(self):
+        now, clock = time.monotonic(), time.time()
+        try:
+            self.shy_file.parent.mkdir(parents=True, exist_ok=True)
+            self.shy_file.write_text(json.dumps({name: round(clock + until - now) for name, until in list(self.shy.items()) if until > now and name}, indent=1), encoding="utf-8")
+        except OSError:
+            pass
+
+    def ask_again(self):
+        """It looks for another kind of game now: who refused the old one may like it. Who never plays bots stays alone."""
+        self.shy = {name: until for name, until in list(self.shy.items()) if until > time.monotonic() + NEVER / 2}
 
     def _cancel(self):
         try:
@@ -521,6 +543,7 @@ class Bot(threading.Thread):
                 self.log(f"next challenge in {(self.next_seek - now) / 60:.0f} minutes; it can still be challenged")
             else:                                       # the other one has, or doesn't take challenges: somebody else, soon
                 self.shy[bot["id"]] = now + (seconds or 24 * 3600)
+                self._save_shy()
                 self.next_seek = min(self.next_seek, now + 10)
 
 
