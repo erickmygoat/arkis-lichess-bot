@@ -33,7 +33,19 @@ from player import Engine, Game
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent if (HERE.parent / "chess_engine").is_dir() else HERE     # inside the ARKIS project, or on its own
-ENGINE = ROOT / "chess_engine" / "build" / "arkis_engine.exe"
+def _default_engine() -> Path:
+    manifest = ROOT / "engines" / "SELECTED_PRIME.json"
+    if manifest.is_file():
+        try:
+            exe = Path(json.loads(manifest.read_text(encoding="utf-8"))["exe"])
+            if exe.is_file():
+                return exe
+        except (OSError, KeyError, json.JSONDecodeError):
+            pass
+    return ROOT / "chess_engine" / "build" / "arkis_engine.exe"
+
+
+ENGINE = _default_engine()
 ENGINE_OPTIONS = HERE / "engine_options.txt"        # further UCI options for the engine, one "Name = value" a line
 GAMES = ROOT / "games" / "lichess"
 APP_SETTINGS = ROOT / "chess_engine" / "app" / "settings.ini"

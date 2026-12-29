@@ -1,0 +1,25 @@
+{
+  "engine": "ARKIS_Yang",
+  "role": "SELECTED PRIME ENGINE (The Magician \u2014 Attack-First)",
+  "is_selected_prime": true,
+  "source_net": "frank_1_apex_v3_final",
+  "promoted_stack": "ARKIS_Yang(f1+f2+f5)",
+  "params_overrides": {
+    "RfpMargin": 67,
+    "FutBase": 75,
+    "FutSlope": 90
+  },
+  "uci_defaults_competitive": {
+    "PlayMode": "Auto",
+    "Sharpness": 65,
+    "Contempt": 0
+  },
+  "uci_defaults_analysis": {
+    "PlayMode": "Analysis",
+    "Sharpness": 50,
+    "Contempt": 0
+  },
+  "exe_sha256": "f2702165dcb6a1a9af764de9849c70fe9d5ddfdd0a2cdb9aec9d3242dca6fb15",
+  "nnue_sha256": "4df2fb65e016fe72881b8375d8c133cd07cc1d9d11cc5ac1ff3c1d4d6ed26209",
+  "updated_utc": "2026-12-29T10:03:14.800297+00:00"
+}
