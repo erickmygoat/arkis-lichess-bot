@@ -1,6 +1,6 @@
 <p align="center"><img src="yin-yang.svg" width="160" alt="Yin and yang symbol"></p>
 
-# ARKIS Yin & Yang Chess
+# Arkis: Yin & Yang Chess
 
 ARKIS is two chess engines from one family. **Yang** is built to attack. **Yin** is built to hold, wait and grind. Each has its own neural net and its own search settings, and you can switch between them.
 
